@@ -23,126 +23,83 @@ shortest one.
 """
 import os
 import sys
-from itertools import permutations
 
 # ---- static tables -------------------------------------------------
-# MD[tile * 16 + pos]: Manhattan distance from pos to tile's goal.
-# DELTA[(tile << 8) | (blank << 4) | newpos]: change in MD when
-# tile slides from newpos into blank. PKX[same index]: XOR mask
-# swapping the tile's nibble between the two cells of the packed
-# 64-bit board (cell p at bits (15 - p) * 4).
-MD = [0] * 256
+# GR/GC[tile]: goal row/column. T5: linear-conflict cost of one
+# line by its base-5 index (one digit per cell: 0 for the blank
+# or a tile whose goal line is elsewhere, else the tile's goal
+# coordinate along the line plus 1). The line's tiles in board
+# order must end in goal order; each tile outside a longest
+# increasing subsequence steps aside and returns, costing 2, so
+# T5[idx] = 2 * (tiles - LIS length). The 625 costs (each 0, 2, 4
+# or 6) are packed two bits apiece below and expanded at startup.
+GR = [0] * 16
+GC = [0] * 16
 for _t in range(1, 16):
-    _gr, _gc = divmod(_t - 1, 4)
-    for _p in range(16):
-        MD[(_t << 4) | _p] = abs((_p >> 2) - _gr) + abs((_p & 3) - _gc)
-GROW = [0] * 16
-GCOL = [0] * 16
-for _t in range(1, 16):
-    GROW[_t], GCOL[_t] = divmod(_t - 1, 4)
-DELTA = [0] * 4096
-PKX = [0] * 4096
-for _t in range(16):
-    _mdb = MD[_t << 4:(_t << 4) + 16]
-    for _bp in range(16):
-        _base = (_t << 8) | (_bp << 4)
-        _pkb = _t << ((15 - _bp) << 2)
-        for _np in range(16):
-            DELTA[_base | _np] = _mdb[_bp] - _mdb[_np]
-            PKX[_base | _np] = _pkb | (_t << ((15 - _np) << 2))
+    GR[_t], GC[_t] = divmod(_t - 1, 4)
+_T5P = b'\x00P\x05\x15P\x00Q\x95j\xa9\x95V\t\x15U\xa5VZ%PTAUi\x95\x00Q\x05\x15PUR\x95j\xa9\x95V\x99\xaa\xff\xfa\xab\xafz\xa9\xa9\xea\xaf\xbe\xea\x95\xa6Z\xaa\xfa\xaaW\x99j\xa9\x95\xaa\x0e\x15U\xa5VZ%U\xa9\xa6\x9aj\xaa\xa5\xa6\xaa\xbf\xfa\xaaW\x9aj\xa9\xea\xab^e\xaa\xa5V\xaa:PTAUi\x95T\xa5Zj\xaa\xa9BEU\xa9\xa5\x96Zi\xaa\xa5\xaa\xafz\x95\xa9\x96Z\xa9\xea\x00Q\x05\x15PUR\x95j\xa9\x95\xa6\n\x15U\xa5VZ*PTAUi\xa5U\xa6Zj\xa5\xaa\x03'
+T5 = bytearray(625)
+for _i in range(625):
+    T5[_i] = ((_T5P[_i >> 2] >> (2 * (_i & 3))) & 3) * 2
+P5 = (1, 5, 25, 125)
 
-# MOVES[blank]: legal blank slides as tuples (newpos, letter,
-# horizontal, line, from, to, sh_old, sh_new, sh_cross,
-# delta_index), listed D, L, R, U at every blank cell. line/from/to
-# name the row (horizontal slide) or column (vertical slide) the
-# tile travels along; the shifts locate the tile's nibble in the
-# line patterns before/after the slide and in the crossing line.
-def _moves_from(p):
-    r, c = p >> 2, p & 3
-    out = []
-    for step, ch, horiz in ((4, 'D', 0), (-1, 'L', 1), (1, 'R', 1), (-4, 'U', 0)):
-        np_ = p + step
-        if np_ < 0 or np_ > 15:
-            continue
-        if horiz and (np_ >> 2) != r:
-            continue
-        if horiz:
-            line, frm, to = r, c, np_ & 3
-        else:
-            line, frm, to = c, r, np_ >> 2
-        out.append((np_, ch, horiz, line, frm, to,
-                    (3 - frm) << 2, (3 - to) << 2, (3 - line) << 2,
-                    (p << 4) | np_))
-    return tuple(out)
-
-
-MOVES = tuple(_moves_from(_p) for _p in range(16))
-
-# Linear-conflict cost of one line: the tiles belonging to the
-# line, in board order, must end in goal order; each tile outside
-# a longest increasing subsequence has to step aside and return,
-# costing 2 moves. LCSEQ caches that cost for every sequence of
-# up to four goal coordinates (packed two bits each, plus length);
-# ROWLC/COLLC cache it per 16-bit line pattern, filled lazily
-# (255 = unknown).
-LCSEQ = [0] * 1280
-
-
-def _lc_of_seq(seq):
-    # 2 * (len - LIS length), by patience piles.
-    tails = []
-    for x in seq:
-        lo, hi = 0, len(tails)
-        while lo < hi:
-            mid = (lo + hi) >> 1
-            if tails[mid] < x:
-                lo = mid + 1
-            else:
-                hi = mid
-        if lo == len(tails):
-            tails.append(x)
-        else:
-            tails[lo] = x
-    return 2 * (len(seq) - len(tails))
+# MOVES[blank]: legal blank slides as [newpos, letter, tile
+# shift, combos, child moves], listed D, L, R, U at every blank
+# cell. combos[tile] = (md delta, packed-board XOR mask, line1,
+# delta1, line2, delta2, line3, delta3): everything sliding that
+# tile into the blank changes. Lines 0-3 are rows, 4-7 columns;
+# a zero delta means that line's base-5 index (and so its
+# conflict cost) is unchanged. A slide touches at most three
+# lines: its own row/column and the two crossing lines. The
+# board is packed four bits per cell, cell p at bits (15 - p)
+# * 4, so the tile at newpos is (packed >> shift) & 15 and
+# sliding it XORs the mask in. Each slide carries the child
+# cell's move list, so the search never indexes MOVES by cell.
+def _build_moves():
+    MD = [abs((p >> 2) - GR[t]) + abs((p & 3) - GC[t])
+          for t in range(16) for p in range(16)]
+    moves = []
+    for bp in range(16):
+        r, c = bp >> 2, bp & 3
+        ms = []
+        shb = (15 - bp) << 2
+        for step, ch in ((4, 'D'), (-1, 'L'), (1, 'R'), (-4, 'U')):
+            np_ = bp + step
+            if np_ < 0 or np_ > 15 or (step in (-1, 1) and (np_ >> 2) != r):
+                continue
+            shn = (15 - np_) << 2
+            combos = []
+            for t in range(16):
+                mdd = MD[(t << 4) | bp] - MD[(t << 4) | np_]
+                pkx = (t << shb) | (t << shn)
+                gr, gc = GR[t], GC[t]
+                if step in (-1, 1):
+                    c1, c2 = c, np_ & 3
+                    d1 = (gc + 1) * (P5[c1] - P5[c2]) if gr == r else 0
+                    d2 = (gr + 1) * P5[r] if gc == c1 else 0
+                    d3 = -(gr + 1) * P5[r] if gc == c2 else 0
+                    combos.append((mdd, pkx, r, d1, 4 + c1, d2, 4 + c2, d3))
+                else:
+                    r1, r2 = r, np_ >> 2
+                    d1 = (gr + 1) * (P5[r1] - P5[r2]) if gc == c else 0
+                    d2 = (gc + 1) * P5[c] if gr == r1 else 0
+                    d3 = -(gc + 1) * P5[c] if gr == r2 else 0
+                    combos.append((mdd, pkx, 4 + c, d1, r1, d2, r2, d3))
+            ms.append([np_, ch, shn, tuple(combos), None])
+        moves.append(ms)
+    for ms in moves:
+        for e in ms:
+            e[4] = moves[e[0]]
+    return moves
 
 
-for _ln in range(5):
-    for _seq in permutations((0, 1, 2, 3), _ln):
-        _pk = 0
-        for _i, _x in enumerate(_seq):
-            _pk |= _x << (2 * _i)
-        LCSEQ[_ln * 256 + _pk] = _lc_of_seq(_seq)
-ROWLC = [bytearray(b'\xff' * 65536) for _ in range(4)]
-COLLC = [bytearray(b'\xff' * 65536) for _ in range(4)]
-
-
-def _line_lc(table, line, pat, is_row):
-    pk = 0
-    ln = 0
-    if is_row:
-        for shift in (12, 8, 4, 0):
-            t = (pat >> shift) & 15
-            if t and GROW[t] == line:
-                pk |= GCOL[t] << (ln << 1)
-                ln += 1
-    else:
-        for shift in (12, 8, 4, 0):
-            t = (pat >> shift) & 15
-            if t and GCOL[t] == line:
-                pk |= GROW[t] << (ln << 1)
-                ln += 1
-    v = LCSEQ[(ln << 8) | pk]
-    table[line][pat] = v
-    return v
+MOVES = _build_moves()
 
 
 def solve(board):
     # Canonical shortest sequence for one board.
-    board = board[:]
-    rows = [0, 0, 0, 0]
-    cols = [0, 0, 0, 0]
-    rlc = [0, 0, 0, 0]
-    clc = [0, 0, 0, 0]
+    idx = [0] * 8
+    lcv = [0] * 8
     md = 0
     bp = 0
     packed = 0
@@ -152,71 +109,42 @@ def solve(board):
         if t == 0:
             bp = p
         else:
-            md += MD[(t << 4) | p]
-        rows[p >> 2] |= t << ((3 - (p & 3)) << 2)
-        cols[p & 3] |= t << ((3 - (p >> 2)) << 2)
+            r, c = p >> 2, p & 3
+            md += abs(r - GR[t]) + abs(c - GC[t])
+            if GR[t] == r:
+                idx[r] += (GC[t] + 1) * P5[c]
+            if GC[t] == c:
+                idx[4 + c] += (GR[t] + 1) * P5[r]
     if md == 0:
         return ''
-    rsum = 0
-    csum = 0
-    for r in range(4):
-        v = ROWLC[r][rows[r]]
-        if v == 255:
-            v = _line_lc(ROWLC, r, rows[r], True)
-        rlc[r] = v
-        rsum += v
-    for c in range(4):
-        v = COLLC[c][cols[c]]
-        if v == 255:
-            v = _line_lc(COLLC, c, cols[c], False)
-        clc[c] = v
-        csum += v
+    lc = 0
+    for i in range(8):
+        v = T5[idx[i]]
+        lcv[i] = v
+        lc += v
     path = [''] * 64
     tt = {}
-    state = [md + rsum + csum, 1 << 30]
+    state = [md + lc, 1 << 30]
 
-    def dfs(bp, g, md, rsum, csum, pb, packed, bound,
-            board=board, rows=rows, cols=cols, rlc=rlc, clc=clc,
-            MOVES=MOVES, ROWLC=ROWLC, COLLC=COLLC, DELTA=DELTA,
-            PKX=PKX, GROW=GROW, GCOL=GCOL,
-            path=path, tt=tt, ttget=tt.get, state=state):
+    def dfs(moves, bp, g, md, lc, pb, packed, bound,
+            T5=T5, idx=idx, lcv=lcv, path=path, tt=tt,
+            ttget=tt.get, state=state):
         ng = g + 1
         budget_r = bound - ng
         nb = state[1]
-        for mv in MOVES[bp]:
-            np_, ch, horiz, a, b, c, sh1, sh2, sh3, idxb = mv
+        for np_, ch, sh, combos, cmoves in moves:
             if np_ == pb:
                 continue
-            t = board[np_]
-            tidx = (t << 8) | idxb
-            nmd = md + DELTA[tidx]
-            # Only one line's conflict cost can change: the tile's
-            # goal column (horizontal slide) or goal row (vertical
-            # slide), and only when the slide enters or leaves it.
-            # aff names that line (0-3 column, 4-7 row), -1 none.
-            nrsum = rsum
-            ncsum = csum
-            aff = -1
-            v = 0
-            if horiz:
-                gc = GCOL[t]
-                if gc == b or gc == c:
-                    ncp = cols[gc] ^ (t << sh3)
-                    v = COLLC[gc][ncp]
-                    if v == 255:
-                        v = _line_lc(COLLC, gc, ncp, False)
-                    ncsum = csum + v - clc[gc]
-                    aff = gc
-            else:
-                gr = GROW[t]
-                if gr == b or gr == c:
-                    nrp = rows[gr] ^ (t << sh3)
-                    v = ROWLC[gr][nrp]
-                    if v == 255:
-                        v = _line_lc(ROWLC, gr, nrp, True)
-                    nrsum = rsum + v - rlc[gr]
-                    aff = gr + 4
-            f = ng + nmd + nrsum + ncsum
+            mdd, pkx, l1, d1, l2, d2, l3, d3 = combos[(packed >> sh) & 15]
+            nmd = md + mdd
+            nlc = lc
+            if d1:
+                nlc += T5[idx[l1] + d1] - lcv[l1]
+            if d2:
+                nlc += T5[idx[l2] + d2] - lcv[l2]
+            if d3:
+                nlc += T5[idx[l3] + d3] - lcv[l3]
+            f = ng + nmd + nlc
             if f > bound:
                 if f < nb:
                     nb = f
@@ -225,32 +153,34 @@ def solve(board):
             if nmd == 0:
                 path[g] = ch
                 return ng
-            npacked = packed ^ PKX[tidx]
+            npacked = packed ^ pkx
             if ttget(npacked, -1) >= budget_r:
                 continue
             tt[npacked] = budget_r
-            board[bp] = t
-            board[np_] = 0
             path[g] = ch
-            m1 = (t << sh1) | (t << sh2)
-            m2 = t << sh3
-            la, lb = (rows, cols) if horiz else (cols, rows)
-            la[a] ^= m1
-            lb[b] ^= m2
-            lb[c] ^= m2
-            if aff >= 0:
-                lst = clc if aff < 4 else rlc
-                ov = lst[aff & 3]
-                lst[aff & 3] = v
-                r = dfs(np_, ng, nmd, nrsum, ncsum, bp, npacked, bound)
-                lst[aff & 3] = ov
-            else:
-                r = dfs(np_, ng, nmd, nrsum, ncsum, bp, npacked, bound)
-            la[a] ^= m1
-            lb[b] ^= m2
-            lb[c] ^= m2
-            board[bp] = 0
-            board[np_] = t
+            o1 = o2 = o3 = 0
+            if d1:
+                idx[l1] += d1
+                o1 = lcv[l1]
+                lcv[l1] = T5[idx[l1]]
+            if d2:
+                idx[l2] += d2
+                o2 = lcv[l2]
+                lcv[l2] = T5[idx[l2]]
+            if d3:
+                idx[l3] += d3
+                o3 = lcv[l3]
+                lcv[l3] = T5[idx[l3]]
+            r = dfs(cmoves, np_, ng, nmd, nlc, bp, npacked, bound)
+            if d1:
+                idx[l1] -= d1
+                lcv[l1] = o1
+            if d2:
+                idx[l2] -= d2
+                lcv[l2] = o2
+            if d3:
+                idx[l3] -= d3
+                lcv[l3] = o3
             if r:
                 return r
             nb = state[1]
@@ -259,7 +189,7 @@ def solve(board):
     while True:
         state[1] = 1 << 30
         tt[packed] = state[0]
-        r = dfs(bp, 0, md, rsum, csum, -1, packed, state[0])
+        r = dfs(MOVES[bp], bp, 0, md, lc, -1, packed, state[0])
         if r:
             return ''.join(path[:r])
         state[0] = state[1]
@@ -298,7 +228,7 @@ def main():
     # One board per line, sixteen integers; splitting the whole
     # file into integers also tolerates a missing final newline.
     # A leading board count is accepted as a fallback.
-    nums = [int(x) for x in data.split()]
+    nums = list(map(int, data.split()))
     if nums and len(nums) == 1 + 16 * nums[0]:
         boards = [nums[1 + 16 * i:17 + 16 * i] for i in range(nums[0])]
     else:
